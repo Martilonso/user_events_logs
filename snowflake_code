@@ -1,0 +1,126 @@
+CREATE OR REPLACE FILE FORMAT WEB_LOGS_PROJECT.RAW.CSV_LOG_FORMAT
+TYPE = 'CSV'
+FIELD_DELIMITER = ','
+SKIP_HEADER = 1
+FIELD_OPTIONALLY_ENCLOSED_BY = '"';
+
+LIST @WEB_LOGS_PROJECT.RAW.INT_STAGE_WEB_LOGS;
+
+COPY INTO WEB_LOGS_PROJECT.RAW.USER_VISITS
+FROM @WEB_LOGS_PROJECT.RAW.INT_STAGE_WEB_LOGS
+FILE_FORMAT = (FORMAT_NAME = WEB_LOGS_PROJECT.RAW.CSV_LOG_FORMAT);
+
+SELECT * FROM WEB_LOGS_PROJECT.RAW.USER_VISITS;
+
+CREATE OR REPLACE TABLE RAW.USER_VISITS (
+    is_mobile BOOLEAN,
+    n_products_viewed INTEGER,
+    visit_duration FLOAT,
+    is_returning_visitor BOOLEAN,
+    time_of_day INTEGER,
+    user_action INTEGER
+);
+
+SELECT * FROM WEB_LOGS_PROJECT.RAW.USER_VISITS;
+
+
+CREATE OR REPLACE TABLE ANALYTICS.USER_VISITS_ENRICHED (
+    is_mobile BOOLEAN,
+    n_products_viewed INTEGER,
+    visit_duration FLOAT,
+    is_returning_visitor BOOLEAN,
+    time_of_day INTEGER,
+    time_of_day_desc STRING,
+    user_action INTEGER,
+    user_action_desc STRING,
+    avg_time_per_product_min FLOAT,
+    conversion_flag BOOLEAN,
+    session_category STRING,
+    load_timestamp TIMESTAMP_NTZ
+);
+
+
+CREATE OR REPLACE STREAM RAW.USER_VISITS_STREAM 
+ON TABLE RAW.USER_VISITS
+SHOW_INITIAL_ROWS = TRUE;
+
+CREATE OR REPLACE TASK WEB_LOGS_PROJECT.ANALYTICS.USER_VISITS_TASK
+  WAREHOUSE = COMPUTE_WH
+  SCHEDULE = '5 MINUTE'
+AS
+MERGE INTO ANALYTICS.USER_VISITS_ENRICHED AS TARGET
+USING (
+    SELECT
+        *,
+        CURRENT_TIMESTAMP() AS load_timestamp,
+        CASE 
+            WHEN n_products_viewed = 0 THEN 0 
+            ELSE ROUND(visit_duration / n_products_viewed, 2) 
+        END AS avg_time_per_product_min
+    FROM RAW.USER_VISITS_STREAM
+) AS SOURCE
+ON TARGET.is_mobile = SOURCE.is_mobile
+   AND TARGET.n_products_viewed = SOURCE.n_products_viewed
+   AND TARGET.visit_duration = SOURCE.visit_duration
+   AND TARGET.time_of_day = SOURCE.time_of_day
+   AND TARGET.user_action = SOURCE.user_action
+WHEN MATCHED THEN 
+    UPDATE SET
+        TARGET.conversion_flag = CASE WHEN SOURCE.user_action IN (2,3) THEN TRUE ELSE FALSE END,
+        TARGET.session_category = CASE 
+            WHEN SOURCE.visit_duration <= 0.33 AND SOURCE.user_action = 0 THEN 'Baja'
+            WHEN SOURCE.visit_duration <= 1.5 THEN 'Media'
+            ELSE 'Alta'
+        END,
+        TARGET.avg_time_per_product_min = SOURCE.avg_time_per_product_min,
+        TARGET.load_timestamp = SOURCE.load_timestamp
+WHEN NOT MATCHED THEN 
+    INSERT (
+        is_mobile,
+        n_products_viewed,
+        visit_duration,
+        is_returning_visitor,
+        time_of_day,
+        time_of_day_desc,
+        user_action,
+        user_action_desc,
+        avg_time_per_product_min,
+        conversion_flag,
+        session_category,
+        load_timestamp
+    )
+    VALUES (
+        SOURCE.is_mobile,
+        SOURCE.n_products_viewed,
+        SOURCE.visit_duration,
+        SOURCE.is_returning_visitor,
+        SOURCE.time_of_day,
+        CASE SOURCE.time_of_day
+            WHEN 0 THEN 'Madrugada'
+            WHEN 1 THEN 'Mañana'
+            WHEN 2 THEN 'Tarde'
+            WHEN 3 THEN 'Noche'
+        END,
+        SOURCE.user_action,
+        CASE SOURCE.user_action
+            WHEN 0 THEN 'Ninguna'
+            WHEN 1 THEN 'Click'
+            WHEN 2 THEN 'Añadir al carrito'
+            WHEN 3 THEN 'Compra'
+        END,
+        SOURCE.avg_time_per_product_min,
+        CASE WHEN SOURCE.user_action IN (2,3) THEN TRUE ELSE FALSE END,
+        CASE 
+            WHEN SOURCE.visit_duration <= 0.33 AND SOURCE.user_action = 0 THEN 'Baja'
+            WHEN SOURCE.visit_duration <= 1.5 THEN 'Media'
+            ELSE 'Alta'
+        END,
+        SOURCE.load_timestamp
+    );
+
+
+SELECT * FROM WEB_LOGS_PROJECT.ANALYTICS.USER_VISITS_ENRICHED;
+
+SELECT * FROM WEB_LOGS_PROJECT.RAW.USER_VISITS;
+
+//TRUNCATE TABLE WEB_LOGS_PROJECT.ANALYTICS.USER_VISITS_ENRICHED;
